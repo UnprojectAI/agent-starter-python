@@ -26,13 +26,11 @@ load_dotenv(".env.local")
 
 
 class Assistant(Agent):
-    def __init__(self, chat_ctx: ChatContext = None) -> None:
+    def __init__(self, chat_ctx: ChatContext = None, instructions: str = None) -> None:
+        print("instructions", instructions)
         super().__init__(
-            instructions="""
-            You are a career advisor assistant. Your goal is to ask the user questions
-            to understand their background, skills, and interests. Then help them
-            figure out what job or field might suit them best.
-            Speak clearly, be empathetic, and let them talk.
+            instructions=instructions or """
+            none instructions provided
             """,
             chat_ctx=chat_ctx
         )
@@ -73,6 +71,8 @@ async def entrypoint(ctx: JobContext):
     }
 
     background = "The user has not provided any background info yet."
+    instructions = "none instructions provided"
+    greeting = "none greeting provided"
     
     # Join the room and connect to the user first
     await ctx.connect()
@@ -87,7 +87,15 @@ async def entrypoint(ctx: JobContext):
         logger.info(f"Participant metadata: {participant.metadata}")
         try:
             meta = participant.metadata
-            background = f"The user is resume data is {meta}."
+            try:
+                meta_dict = json.loads(meta) if meta else {}
+            except json.JSONDecodeError:
+                meta_dict = {}
+                logger.warning("Invalid JSON in participant.metadata, using empty dict")
+
+            background = f"The user's resume data is {meta_dict.get('background', 'none background provided')}."
+            instructions = f"The user's instructions are {meta_dict.get('instructions', 'none instructions provided')}."
+            greeting = meta_dict.get('greeting', 'none greeting provided')
             logger.info(f"Successfully parsed participant metadata: {background}")
         except Exception as e:
             logger.warning(f"Failed to parse participant metadata: {e}")
@@ -110,7 +118,7 @@ async def entrypoint(ctx: JobContext):
     chat_ctx = ChatContext()
     chat_ctx.add_message(role="system", content=background)
 
-    assistant = Assistant(chat_ctx=chat_ctx)
+    assistant = Assistant(chat_ctx=chat_ctx, instructions=instructions)
     # Set up a voice AI pipeline using OpenAI, Cartesia, Deepgram, and the LiveKit turn detector
     session = AgentSession(
         # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
@@ -175,7 +183,7 @@ async def entrypoint(ctx: JobContext):
         # Join the room and connect to the user
 
     # Send starting reply after connection
-    await session.say("Hi! I'm your career guide. Let's find the best job for you.", allow_interruptions=True)
+    await session.say(greeting, allow_interruptions=True)
 
 
 if __name__ == "__main__":
