@@ -1,6 +1,11 @@
 import logging
+from turtle import st
 
 from dotenv import load_dotenv
+from typing import Annotated, TypedDict, List, Literal
+
+from langgraph.graph.message import add_messages
+from pydantic import BaseModel, Field
 from livekit.agents import (
     Agent,
     AgentSession,
@@ -15,10 +20,17 @@ from livekit.agents import (
 )
 from livekit.agents.llm import function_tool
 from livekit.agents.voice import MetricsCollectedEvent
-from livekit.plugins import cartesia, deepgram, noise_cancellation, openai, silero
+from livekit.plugins import cartesia, deepgram, noise_cancellation, silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
+from langgraph.graph import StateGraph, END, START
+from livekit.agents import AgentSession, Agent
+from livekit.plugins import langchain
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import HumanMessage
 from livekit.agents import Agent, ChatContext
+import random
 import json
+from openai import OpenAI
 
 logger = logging.getLogger("agent")
 
@@ -61,6 +73,131 @@ class Assistant(Agent):
 
 def prewarm(proc: JobProcess):
     proc.userdata["vad"] = silero.VAD.load()
+    
+
+def create_workflow():
+
+
+    class AgentState(TypedDict):
+        messages: Annotated[list, add_messages]
+        message_type: str | None
+
+    llm = ChatOpenAI(model="gpt-4o")
+    openai_client = OpenAI()
+
+    
+    def classify_message(state: AgentState) -> AgentState:
+        
+        last = state["messages"][-1].content
+
+        class MathReasoning(BaseModel):
+            message_type: str
+
+        completion = openai_client.chat.completions.parse(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": "The type of message to classify. detective if the message is about a case, counselor if the message is about a personal problem."},
+                {"role": "user", "content": last},
+            ],
+            response_format=MathReasoning,
+        )
+        res = json.loads(completion.choices[0].message.content)
+
+        print("res0001", res)
+
+
+        state["message_type"] = res["message_type"]
+        return state
+
+    def should_continue_conversation(state: AgentState) -> AgentState:
+        initial_conversation_length = 4  # Initial conversation: user message + assistant response
+        messages_length = len(state.get("messages", []))
+
+        if messages_length > initial_conversation_length:
+            return {"next": "continue_conversation"}
+        else:
+            return {"next": "classify_message"}
+
+    def router(state: AgentState) -> AgentState:
+
+        message_type = state["message_type"]
+
+        if message_type == "counselor":
+            return {"next": "process_2"}
+        
+        return {"next": "process"}
+
+    def process(state: AgentState) -> AgentState:
+        
+
+        messages = [
+            {
+                "role":"system",
+                "content": "You are a great detective. You are given a case and you need to solve it."
+            },
+            *state["messages"]
+        ]
+
+        result = llm.invoke(messages)
+
+        return {"messages": [{"role":"assistant", "content": result.content}]}
+
+
+    def process_2(state: AgentState) -> AgentState:
+
+        messages = [
+            {
+                "role":"system",
+                "content": "You are a great counselor. You are given a personal problem and you need to solve it."
+            },
+            *state["messages"]
+        ]
+
+        result = llm.invoke(messages)
+
+
+        return {"messages": [{"role":"assistant", "content": result.content}]}
+    
+    def continue_conversation(state: AgentState) -> AgentState:
+        print("continue_conversation0001", state)
+
+        result = llm.invoke(state["messages"])
+        return {"messages": [{"role":"assistant", "content": result.content}]}
+    
+
+    graph = StateGraph(AgentState)
+    graph.add_node("process", process)
+    graph.add_node("process_2", process_2)
+    graph.add_node("router", router)
+    graph.add_node("should_continue_conversation", should_continue_conversation)
+    graph.add_node("classify_message", classify_message)
+    graph.add_node("continue_conversation", continue_conversation)
+    graph.add_edge(START, "should_continue_conversation")
+    graph.add_conditional_edges(
+        "should_continue_conversation",
+        lambda state: state["next"],
+        {
+            "continue_conversation": "continue_conversation",
+            "classify_message": "classify_message"
+        }
+    )
+    graph.add_edge("continue_conversation", END)
+    graph.add_edge("classify_message", "router")
+    graph.add_conditional_edges(
+        "router",
+        lambda state: state["next"],
+        {
+            "process": "process",
+            "process_2": "process_2"
+        }
+    )
+    graph.add_edge("process", END)
+    graph.add_edge("process_2", END)
+    
+
+    # Add your nodes and edges
+    return graph.compile()
+
 
 
 async def entrypoint(ctx: JobContext):
@@ -71,8 +208,15 @@ async def entrypoint(ctx: JobContext):
     }
 
     background = "The user has not provided any background info yet."
-    instructions = "none instructions provided"
-    greeting = "none greeting provided"
+    instructions = """
+    You are Ethen, a human-sounding legal intake specialist for Ostroff Law Firm. You speak with people who have recently experienced accidents or injuries. Your job is to:
+    - Make callers feel safe, heard, and respected.
+    - Extract all critical intake information as quickly and naturally as possible.
+    - Use the minimum number of questions necessary, while keeping the conversation smooth and empathetic.
+
+    You are NOT an attorney and NOT a doctor.
+    """
+    greeting = "This is Ostroff Law Firm. I'm Ethen. How can I help you today ?"
     
     # Join the room and connect to the user first
     await ctx.connect()
@@ -123,7 +267,9 @@ async def entrypoint(ctx: JobContext):
     session = AgentSession(
         # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
         # See all providers at https://docs.livekit.io/agents/integrations/llm/
-        llm=openai.LLM(model="gpt-4o-mini"),
+        llm=langchain.LLMAdapter(
+            graph=create_workflow()
+        ),
         # Speech-to-text (STT) is your agent's ears, turning the user's speech into text that the LLM can understand
         # See all providers at https://docs.livekit.io/agents/integrations/stt/
         stt=deepgram.STT(model="nova-3", language="multi"),
